@@ -455,68 +455,6 @@ enum PanelMetrics {
     static let margin = NSEdgeInsets(top: 4, left: 24, bottom: 32, right: 24)
 }
 
-/// macOS font smoothing ("AppleFontSmoothing" in the current host's global domain).
-/// Smoothing thickens glyph stems; it suits Retina screens but softens text at ~90 PPI.
-@MainActor
-final class TextSmoothing: ObservableObject {
-    private static let key = "AppleFontSmoothing" as CFString
-    /// What running apps, including this one, were launched with.
-    let sharperAtLaunch: Bool
-    @Published private(set) var sharper: Bool
-
-    init() {
-        let current = Self.read() == 0
-        sharper = current
-        sharperAtLaunch = current
-    }
-
-    static func read() -> Int? {
-        CFPreferencesCopyValue(key, kCFPreferencesAnyApplication, kCFPreferencesCurrentUser,
-                               kCFPreferencesCurrentHost) as? Int
-    }
-
-    func setSharper(_ value: Bool) {
-        CFPreferencesSetValue(Self.key, (value ? 0 : 1) as CFNumber, kCFPreferencesAnyApplication,
-                              kCFPreferencesCurrentUser, kCFPreferencesCurrentHost)
-        CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost)
-        sharper = Self.read() == 0
-    }
-}
-
-/// Sample text drawn with or without font smoothing, so the setting can be compared
-/// immediately. Smoothing only applies on an opaque background, hence the filled well.
-final class SmoothingSampleView: NSView {
-    var smooth = true { didSet { needsDisplay = true } }
-    override var isOpaque: Bool { true }
-    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 26) }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let context = NSGraphicsContext.current?.cgContext else { return }
-        NSColor.textBackgroundColor.setFill()
-        bounds.fill()
-        context.setAllowsFontSmoothing(true)
-        context.setShouldSmoothFonts(smooth)
-        let text = "The quick brown fox jumps over the lazy dog" as NSString
-        let font = NSFont.systemFont(ofSize: 12)
-        let y = ((bounds.height - font.ascender + font.descender) / 2).rounded()
-        text.draw(at: NSPoint(x: 8, y: y), withAttributes: [.font: font, .foregroundColor: NSColor.labelColor])
-    }
-}
-
-struct SmoothingSample: NSViewRepresentable {
-    let smooth: Bool
-    func makeNSView(context: Context) -> SmoothingSampleView {
-        let view = SmoothingSampleView()
-        view.wantsLayer = true
-        view.layer?.cornerRadius = 7
-        view.layer?.cornerCurve = .continuous
-        view.layer?.masksToBounds = true
-        view.smooth = smooth
-        return view
-    }
-    func updateNSView(_ view: SmoothingSampleView, context: Context) { view.smooth = smooth }
-}
-
 /// HiDPI for a low-density external monitor: macOS draws onto a virtual HiDPI display at
 /// twice the monitor's resolution, and the monitor mirrors it, scaled down. The virtual
 /// display lives only as long as this app, so quitting or crashing restores the normal
@@ -726,7 +664,6 @@ struct PanelSurface: ViewModifier {
 struct PanelCard: View {
     @ObservedObject var model: BrightnessModel
     @ObservedObject var login: LoginSettings
-    @ObservedObject var smoothing: TextSmoothing
     @ObservedObject var hiDPI: HiDPIController
     var live: Bool { model.ready || (model.loading && model.hasValue) }
 
@@ -766,16 +703,6 @@ struct PanelCard: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("Sharper text").font(.system(size: 12))
-                    Spacer()
-                    Toggle("Sharper text", isOn: Binding(get: { smoothing.sharper },
-                                                         set: { smoothing.setSharper($0) }))
-                        .toggleStyle(.switch)
-                        .controlSize(.mini)
-                        .labelsHidden()
-                }
-                .padding(.horizontal, 5)
-                HStack {
                     Text("HiDPI").font(.system(size: 12))
                     Spacer()
                     Toggle("HiDPI", isOn: Binding(get: { hiDPI.enabled }, set: { hiDPI.setEnabled($0) }))
@@ -804,15 +731,6 @@ struct PanelCard: View {
                 }
                 if let error = hiDPI.error {
                     Text(error)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 5)
-                }
-                SmoothingSample(smooth: !smoothing.sharper)
-                    .frame(height: 26)
-                    .accessibilityHidden(true)
-                if smoothing.sharper != smoothing.sharperAtLaunch {
-                    Text("Other apps update when reopened.")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 5)
@@ -877,17 +795,16 @@ struct PanelRoot: View {
     @ObservedObject var presentation: PanelPresentation
     let model: BrightnessModel
     let login: LoginSettings
-    let smoothing: TextSmoothing
     let hiDPI: HiDPIController
 
     var body: some View {
         let m = PanelMetrics.margin
         // The hidden copy keeps the window's size stable while the visible card forms.
-        PanelCard(model: model, login: login, smoothing: smoothing, hiDPI: hiDPI)
+        PanelCard(model: model, login: login, hiDPI: hiDPI)
             .hidden()
             .accessibilityHidden(true)
             .overlay(alignment: .top) {
-                PanelCard(model: model, login: login, smoothing: smoothing, hiDPI: hiDPI)
+                PanelCard(model: model, login: login, hiDPI: hiDPI)
                     .modifier(PanelSurface(visible: presentation.visible))
                     .offset(y: presentation.visible || Motion.reduced ? 0 : -Motion.drift)
             }
@@ -929,7 +846,6 @@ final class BrightnessPanel: NSPanel {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let model = BrightnessModel()
     let login = LoginSettings()
-    let smoothing = TextSmoothing()
     let hiDPI = HiDPIController()
     var statusItem: NSStatusItem!
     private var panel: BrightnessPanel?
@@ -1002,7 +918,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func createPanel() -> BrightnessPanel {
         let presentation = PanelPresentation()
-        let content = NSHostingView(rootView: PanelRoot(presentation: presentation, model: model, login: login, smoothing: smoothing, hiDPI: hiDPI))
+        let content = NSHostingView(rootView: PanelRoot(presentation: presentation, model: model, login: login, hiDPI: hiDPI))
         content.sizingOptions = [.intrinsicContentSize]
         // Non-activating, like Control Center: the panel takes keyboard focus without
         // activating the app, so the front app's windows and menu bar stay as they are.
@@ -1022,7 +938,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.presentation = presentation
         hosting = content
         // Error and setup lines change the card's height; follow it.
-        sizeObserver = model.objectWillChange.merge(with: login.objectWillChange, smoothing.objectWillChange, hiDPI.objectWillChange)
+        sizeObserver = model.objectWillChange.merge(with: login.objectWillChange, hiDPI.objectWillChange)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.positionPanel() }
         return window
