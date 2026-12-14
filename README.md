@@ -70,7 +70,7 @@ The HiDPI switch makes macOS draw at twice the monitor's resolution (3840×2160 
 
 Click the ⋯ button in the panel for more options: choose a monitor when more than one external monitor is connected, Refresh, Launch at Login, and Quit.
 
-Refresh rescans monitors and reads their current brightness. The app also reconnects after sleep or display changes. It does not change hardware brightness on launch, and a monitor keeps its last brightness setting after you quit. On Realtek PWM monitors where sleep resets the scaler's RAM to boot defaults, the app reapplies your session's brightness level after wake.
+Refresh rescans monitors and reads their current brightness. The app also reconnects after sleep or display changes. It does not change hardware brightness on launch, and a DDC/CI monitor keeps its last brightness setting after you quit. On Realtek PWM monitors where unplugging or sleep resets the scaler's volatile RAM to boot defaults, the app remembers your last brightness per monitor and reapplies it automatically after reconnect or wake.
 
 The app controls external monitors. It does not control the MacBook's built-in screen or request Accessibility or Screen Recording access.
 

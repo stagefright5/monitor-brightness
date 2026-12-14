@@ -98,7 +98,7 @@ During testing, we also caught and fixed two subtle edge cases:
 - **Strict safety gating (never write blindly to unknown monitors)**:
   - Before touching `0xFF4A`, `Sources/RealtekPWM.m` verifies `0xFF23 == 0x6A`, `0xFF24 == 0x3A`, and that PWM0 is enabled, clocked, 8-bit, and pin-routed.
   - Before touching `0xDAC8` (which is a firmware RAM address, unlike silicon register `0xFF4A`), it verifies vendor (`0x1EE4`), model (`0x0161`), RTD2556 chip ID (`0x0000 == 0xD0`), `0xDAC7 == 0x00`, and that `0xDAC8` currently agrees with `255 - FF4A` within ±2. On any other firmware build where that RAM address moved, OSD sync safely disables itself while `0xFF4A` hardware backlight control still works.
-  - Because `0xFF4A` and `0xDAC8` live in volatile scaler RAM (zero flash writes = zero flash wear and zero backlight blinks), standby/sleep resets them to the monitor's boot brightness. The app remembers the session's level and reapplies it ~2 seconds after macOS wakes from sleep.
+  - Because `0xFF4A` and `0xDAC8` live in volatile scaler RAM (zero flash writes = zero flash wear and zero backlight blinks), unplugging the monitor or entering standby resets them to the monitor's boot brightness. The app saves your last brightness per monitor UUID in `UserDefaults` and reapplies it automatically after disconnect/reconnect or sleep/wake (waiting ~2 seconds for the scaler MCU to finish booting, with retries).
 
 ---
 

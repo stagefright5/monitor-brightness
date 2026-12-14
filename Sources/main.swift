@@ -166,8 +166,14 @@ final class BrightnessModel: ObservableObject {
     private var pending: Task<Void, Never>?
     /// A slider change made while the monitor is still being read; applied once it is ready.
     private var queued: Double?
-    /// Last hardware PWM levels set during this session, reapplied if sleep resets scaler RAM.
-    private var realtekSessionLevels: [String: Int] = [:]
+    /// Saved hardware PWM levels per display UUID, reapplied after reconnect or wake because
+    /// Realtek PWM writes live in volatile scaler RAM (no flash wear).
+    private static let realtekLevelsKey = "realtekBrightness"
+    private var savedRealtekLevels: [String: Int] {
+        get { UserDefaults.standard.dictionary(forKey: Self.realtekLevelsKey) as? [String: Int] ?? [:] }
+        set { UserDefaults.standard.set(newValue, forKey: Self.realtekLevelsKey) }
+    }
+    private var reapplyTasks: [String: Task<Void, Never>] = [:]
     var selected: Monitor? { monitors.first { $0.id == selectedID } }
     /// The selected monitor's name, or the last one seen while monitors are being scanned.
     var displayName: String {
@@ -217,17 +223,42 @@ final class BrightnessModel: ObservableObject {
         }
     }
 
-    /// Reapplies any session hardware PWM levels if sleep/standby reset scaler RAM to boot defaults.
-    func reapplyRealtekAfterWake() {
-        let targets = realtekSessionLevels
+    /// Reapplies saved hardware PWM levels after reconnect or wake, since powering off or
+    /// entering standby resets volatile scaler RAM back to the monitor's boot brightness.
+    /// Waits for the scaler to finish booting and retries briefly if the debug I2C bus isn't ready yet.
+    func reapplyRealtek(for uuids: Set<String>? = nil) {
+        let saved = savedRealtekLevels
+        let targets: [String: Int]
+        if let uuids {
+            targets = saved.filter { uuids.contains($0.key) }
+        } else {
+            targets = saved
+        }
         guard !targets.isEmpty else { return }
-        Task {
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            let online = Set(ExternalDisplays.all().map(\.id))
-            for (uuid, target) in targets where online.contains(uuid) {
-                let info = await RealtekPWM.probe(uuid)
-                if info.supported && info.percent != target {
-                    _ = try? await RealtekPWM.write(uuid, percent: target)
+        for (uuid, target) in targets {
+            reapplyTasks[uuid]?.cancel()
+            reapplyTasks[uuid] = Task {
+                defer { self.reapplyTasks[uuid] = nil }
+                // Wait for the monitor's scaler MCU to finish booting after USB-C/HDMI power-on.
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                for attempt in 0..<3 {
+                    if Task.isCancelled { return }
+                    let online = Set(ExternalDisplays.all().map(\.id))
+                    guard online.contains(uuid) else { return }
+                    let info = await RealtekPWM.probe(uuid)
+                    if info.supported {
+                        if info.percent != target,
+                           let actual = try? await RealtekPWM.write(uuid, percent: target),
+                           !Task.isCancelled,
+                           self.selected?.id == uuid {
+                            self.brightness = Double(actual)
+                            UserDefaults.standard.set(self.brightness, forKey: "lastBrightness")
+                        }
+                        return
+                    }
+                    if attempt < 2 {
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    }
                 }
             }
         }
@@ -261,6 +292,11 @@ final class BrightnessModel: ObservableObject {
             guard revision == currentRevision else { return }
             maximum = 100
             brightness = Double(value)
+            if reapplyTasks[monitor.id] == nil {
+                var levels = savedRealtekLevels
+                levels[monitor.id] = value
+                savedRealtekLevels = levels
+            }
         case .ddc:
             let maxValue = try await DDC.read(monitor, maximum: true)
             let value = try await DDC.read(monitor)
@@ -293,6 +329,8 @@ final class BrightnessModel: ObservableObject {
         revision += 1
         let currentRevision = revision
         if monitor.kind == .realtekPWM {
+            reapplyTasks[monitor.id]?.cancel()
+            reapplyTasks[monitor.id] = nil
             let value = Int(brightness.rounded())
             applying = true
             error = nil
@@ -303,7 +341,9 @@ final class BrightnessModel: ObservableObject {
                     let actual = try await RealtekPWM.write(monitor.id, percent: value)
                     guard revision == currentRevision else { return }
                     brightness = Double(actual)
-                    realtekSessionLevels[monitor.id] = actual
+                    var levels = savedRealtekLevels
+                    levels[monitor.id] = actual
+                    savedRealtekLevels = levels
                     UserDefaults.standard.set(brightness, forKey: "lastBrightness")
                     applying = false
                     if abs(actual - value) > 1 {
@@ -903,6 +943,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var sizeObserver: AnyCancellable?
     private var scrollRemainder = 0.0
     private var closeGeneration = 0
+    private var knownExternalIDs: Set<String> = []
     private func trace(_ message: String) {
         if CommandLine.arguments.contains("--debug-ui") {
             NSLog("MonitorBrightness UI: %@", message)
@@ -930,6 +971,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             MainActor.assumeIsolated { self?.menuIsOpen = false }
         }
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(systemDidWake), name: NSWorkspace.didWakeNotification, object: nil)
+        knownExternalIDs = Set(ExternalDisplays.all().map(\.id))
         login.configureOnFirstLaunch()
         hiDPI.start()
         if CommandLine.arguments.contains("--open") {
@@ -939,10 +981,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc func systemDidWake() {
         displaysChanged()
-        model.reapplyRealtekAfterWake()
+        model.reapplyRealtek()
     }
 
     @objc func displaysChanged() {
+        let currentExternalIDs = Set(ExternalDisplays.all().map(\.id))
+        let newlyConnected = currentExternalIDs.subtracting(knownExternalIDs)
+        knownExternalIDs = currentExternalIDs
+        if !newlyConnected.isEmpty {
+            model.reapplyRealtek(for: newlyConnected)
+        }
         hiDPI.displaysChanged()
         // Read hardware only while controls are visible. Opening always rescans.
         if panel?.isVisible == true {
