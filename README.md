@@ -1,6 +1,6 @@
 # Monitor Brightness
 
-Control your external monitor's brightness from the Mac menu bar with a slider in a Control Center–style glass panel. The app changes the monitor's hardware backlight when the monitor supports it, and dims the picture in software when it doesn't.
+Control your external monitor's hardware backlight brightness from the Mac menu bar with a slider in a Control Center–style glass panel.
 
 Coworkers with the same monitor can follow the steps below to build and install their own copy. The app detects each monitor, so no device IDs or code changes are needed.
 
@@ -9,14 +9,12 @@ Coworkers with the same monitor can follow the steps below to build and install 
 You need:
 
 - An Apple Silicon Mac, such as an M1, M2, or M3, running macOS 14 or later.
-- An external monitor connected to the Mac. This app has been tested with an HP M24f FHD (hardware brightness) and an ARZOPA portable monitor over HDMI (software dimming) on an M3 Pro.
+- An external monitor connected to the Mac. This app has been tested with an HP M24f FHD (hardware brightness via DDC/CI) and an ARZOPA portable monitor (hardware backlight PWM via Realtek RTD debug I2C) on an M3 Pro.
 - Apple's Command Line Tools to build the app.
 
 Check your Mac's chip and macOS version in Apple menu > About This Mac. Intel Macs, Windows, and Linux are not supported.
 
-Other monitor brands can work too if they support brightness control over DDC/CI. The app checks each connected monitor; it does not depend on an HP model or a fixed device ID. The same monitor can behave differently through a dock or adapter. Hardware brightness needs DDC/CI, the protocol the app uses to change the backlight, on both the monitor and the connection.
-
-Monitors that don't answer DDC/CI, such as many portable monitors, still get a slider. For those the app dims the picture by scaling the display's gamma, and the panel says so. Software dimming darkens the image rather than the backlight, so it doesn't save power, and it stops at 10% of normal output so the screen never goes black. macOS undoes it when the app quits, so the app remembers each monitor's level and reapplies it at launch, after sleep and after display changes.
+Other monitor brands can work too if they support brightness control over DDC/CI, or if they use a Realtek RTD2xxx scaler whose debug I2C interface (`0x35`) exposes the hardware backlight PWM register (`0xFF4A`) when DDC/CI is disabled. The app checks each connected monitor automatically; it does not depend on a fixed model or device ID. The same monitor can behave differently through a dock or adapter. See [HOW_IT_WORKS.md](HOW_IT_WORKS.md) for the reverse-engineering breakdown and glossary of display/hardware terms.
 
 ## Build and install
 
@@ -72,7 +70,7 @@ The HiDPI switch makes macOS draw at twice the monitor's resolution (3840×2160 
 
 Click the ⋯ button in the panel for more options: choose a monitor when more than one external monitor is connected, Refresh, Launch at Login, and Quit.
 
-Refresh rescans monitors and reads their current brightness. The app also reconnects after sleep or display changes. It does not change hardware brightness on launch, and a DDC/CI monitor keeps its last brightness setting after you quit. A software-dimmed monitor returns to full brightness when you quit, and the app dims it again the next time it opens.
+Refresh rescans monitors and reads their current brightness. The app also reconnects after sleep or display changes. It does not change hardware brightness on launch, and a monitor keeps its last brightness setting after you quit. On Realtek PWM monitors where sleep resets the scaler's RAM to boot defaults, the app reapplies your session's brightness level after wake.
 
 The app controls external monitors. It does not control the MacBook's built-in screen or request Accessibility or Screen Recording access.
 
@@ -115,8 +113,6 @@ If the app cannot find your monitor:
 2. Use the monitor's physical buttons to open its settings. Enable DDC/CI if that option is available.
 3. Try connecting the monitor directly to the Mac if you use a dock or adapter.
 4. Click Refresh in the app.
-
-If the panel says the monitor is dimmed in software but you expected hardware brightness, enable DDC/CI in the monitor's settings or connect it without an adapter, then click Refresh.
 
 If brightness does not change, check whether the monitor's picture mode locks brightness. The app reads the value back after each adjustment and reports communication failures.
 

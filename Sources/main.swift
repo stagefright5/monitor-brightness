@@ -5,11 +5,15 @@ import Combine
 import QuartzCore
 import SwiftUI
 
+enum ControlKind: Equatable {
+    case ddc
+    case realtekPWM
+}
+
 struct Monitor: Identifiable, Equatable {
     let id: String
     let name: String
-    /// Dimmed by scaling the display's gamma, for monitors that don't answer DDC/CI.
-    var software = false
+    var kind: ControlKind = .ddc
 }
 
 struct BrightnessError: LocalizedError {
@@ -79,117 +83,70 @@ enum DDC {
     }
 }
 
-/// Software brightness for monitors without DDC/CI (many portable and TV-style displays):
-/// scales the display's gamma table, as MonitorControl and Lunar do. macOS restores the
-/// normal table when the app quits, so the saved level is reapplied on launch, and again
-/// whenever the system resets the table (display changes, wake, colour profile changes).
+/// Hardware backlight control for Realtek RTD2xxx monitors (such as ARZOPA portable displays)
+/// whose firmware disables DDC/CI (0x37) and exposes the Realtek debug I2C slave (0x35).
+/// Drives the hardware PWM0 backlight duty register (0xFF4A) without writing to flash.
+enum RealtekPWM {
+    static func probeSync(_ uuid: String) -> RealtekPWMInfo {
+        uuid.withCString { rtd_pwm_probe($0) }
+    }
+
+    static func getSync(_ uuid: String) -> Int? {
+        let value = uuid.withCString { rtd_pwm_get($0) }
+        return value >= 0 ? Int(value) : nil
+    }
+
+    static func setSync(_ uuid: String, percent: Int) -> Int? {
+        let value = uuid.withCString { rtd_pwm_set($0, Int32(percent)) }
+        return value >= 0 ? Int(value) : nil
+    }
+
+    static func probe(_ uuid: String) async -> RealtekPWMInfo {
+        await withCheckedContinuation { continuation in
+            DDC.queue.async { continuation.resume(returning: probeSync(uuid)) }
+        }
+    }
+
+    static func read(_ uuid: String) async throws -> Int {
+        let value: Int? = await withCheckedContinuation { continuation in
+            DDC.queue.async { continuation.resume(returning: getSync(uuid)) }
+        }
+        guard let value else {
+            throw BrightnessError(message: "Couldn’t read brightness from this monitor. Check its connection and try Refresh.")
+        }
+        return value
+    }
+
+    static func write(_ uuid: String, percent: Int) async throws -> Int {
+        let value: Int? = await withCheckedContinuation { continuation in
+            DDC.queue.async { continuation.resume(returning: setSync(uuid, percent: percent)) }
+        }
+        guard let value else {
+            throw BrightnessError(message: "Couldn’t change this monitor’s hardware brightness. Check its connection and try Refresh.")
+        }
+        return value
+    }
+}
+
+/// Enumerates online external displays, excluding the built-in screen and this app's HiDPI display.
 @MainActor
-enum SoftwareDimmer {
-    /// The darkest the slider goes, as a fraction of normal output, so 0% never blacks out.
-    static let floor = 0.1
-    private static let levelsKey = "softwareBrightness"
-
-    private struct Table: Equatable {
-        var red: [CGGammaValue], green: [CGGammaValue], blue: [CGGammaValue]
-        func scaled(_ factor: Double) -> Table {
-            let f = CGGammaValue(factor)
-            return Table(red: red.map { $0 * f }, green: green.map { $0 * f }, blue: blue.map { $0 * f })
-        }
-        func matches(_ other: Table) -> Bool {
-            guard red.count == other.red.count else { return false }
-            return zip(red + green + blue, other.red + other.green + other.blue).allSatisfy { abs($0 - $1) < 0.002 }
-        }
-    }
-    /// Each display's table before dimming, and what was last written to it.
-    private static var baselines: [String: Table] = [:]
-    private static var applied: [String: Table] = [:]
-
-    static func factor(for percent: Double) -> Double {
-        floor + (1 - floor) * min(100, max(0, percent)) / 100
-    }
-
+enum ExternalDisplays {
     static func uuid(of display: CGDirectDisplayID) -> String? {
         guard let uuid = CGDisplayCreateUUIDFromDisplayID(display)?.takeRetainedValue() else { return nil }
         return CFUUIDCreateString(nil, uuid) as String?
     }
 
-    private static func onlineDisplays() -> [CGDirectDisplayID] {
+    static func all() -> [Monitor] {
         var ids = [CGDirectDisplayID](repeating: 0, count: 16)
         var count: UInt32 = 0
         CGGetOnlineDisplayList(16, &ids, &count)
-        return Array(ids.prefix(Int(count)))
-    }
-
-    /// External monitors, excluding the built-in screen and this app's HiDPI display.
-    static func externalMonitors() -> [Monitor] {
-        onlineDisplays()
+        return ids.prefix(Int(count))
             .filter { CGDisplayIsBuiltin($0) == 0 && CGDisplayVendorNumber($0) != HiDPIController.vendorID }
             .compactMap { id in
                 guard let uuid = uuid(of: id) else { return nil }
                 let name = NSScreen.screens.first { $0.displayID == id }?.localizedName ?? "External Display"
-                return Monitor(id: uuid, name: name, software: true)
+                return Monitor(id: uuid, name: name, kind: .ddc)
             }
-    }
-
-    private static func display(for uuid: String) -> CGDirectDisplayID? {
-        onlineDisplays().first { Self.uuid(of: $0) == uuid }
-    }
-
-    private static var levels: [String: Double] {
-        get { UserDefaults.standard.dictionary(forKey: levelsKey) as? [String: Double] ?? [:] }
-        set { UserDefaults.standard.set(newValue, forKey: levelsKey) }
-    }
-
-    static func level(for uuid: String) -> Double { levels[uuid] ?? 100 }
-
-    @discardableResult
-    static func setLevel(_ percent: Double, for uuid: String) -> Bool {
-        levels[uuid] = min(100, max(0, percent))
-        return apply(uuid, force: true)
-    }
-
-    private static func read(_ display: CGDirectDisplayID) -> Table? {
-        let capacity = 256
-        var red = [CGGammaValue](repeating: 0, count: capacity), green = red, blue = red
-        var count: UInt32 = 0
-        guard CGGetDisplayTransferByTable(display, UInt32(capacity), &red, &green, &blue, &count) == .success,
-              count > 0 else { return nil }
-        let n = Int(count)
-        return Table(red: Array(red.prefix(n)), green: Array(green.prefix(n)), blue: Array(blue.prefix(n)))
-    }
-
-    /// Writes the saved level to a display. Without `force`, only rewrites a table that
-    /// something else replaced, so it's cheap to call repeatedly.
-    @discardableResult
-    private static func apply(_ uuid: String, force: Bool) -> Bool {
-        guard let display = display(for: uuid), let current = read(display) else { return false }
-        // A table that isn't the one we wrote is the system's (or another app's) new normal.
-        if baselines[uuid] == nil || !(applied[uuid].map { current.matches($0) } ?? false) {
-            baselines[uuid] = current
-        } else if !force {
-            return true
-        }
-        let table = baselines[uuid]!.scaled(factor(for: level(for: uuid)))
-        guard CGSetDisplayTransferByTable(display, UInt32(table.red.count), table.red, table.green, table.blue) == .success
-        else { return false }
-        applied[uuid] = read(display) ?? table
-        return true
-    }
-
-    /// Reapplies dimming to connected monitors whose saved level is below 100%.
-    static func reapplyAll() {
-        let online = Set(externalMonitors().map(\.id))
-        for (uuid, level) in levels where level < 100 && online.contains(uuid) {
-            apply(uuid, force: false)
-        }
-    }
-
-    static var anyDimmed: Bool { levels.values.contains { $0 < 100 } }
-
-    static func restoreAll() {
-        CGDisplayRestoreColorSyncSettings()
-        baselines = [:]
-        applied = [:]
     }
 }
 
@@ -209,6 +166,8 @@ final class BrightnessModel: ObservableObject {
     private var pending: Task<Void, Never>?
     /// A slider change made while the monitor is still being read; applied once it is ready.
     private var queued: Double?
+    /// Last hardware PWM levels set during this session, reapplied if sleep resets scaler RAM.
+    private var realtekSessionLevels: [String: Int] = [:]
     var selected: Monitor? { monitors.first { $0.id == selectedID } }
     /// The selected monitor's name, or the last one seen while monitors are being scanned.
     var displayName: String {
@@ -225,20 +184,27 @@ final class BrightnessModel: ObservableObject {
         error = nil
         Task {
             do {
-                let all = DDC.parseDisplays((try? await DDC.run(["display", "list"])) ?? "")
-                // Prefer hardware brightness for displays that answer DDC/CI reads.
-                var supported: [Monitor] = []
-                for monitor in all {
-                    if let _ = try? await DDC.read(monitor) { supported.append(monitor) }
+                let externals = ExternalDisplays.all()
+                let externalIDs = Set(externals.map(\.id))
+                let ddcList = DDC.parseDisplays((try? await DDC.run(["display", "list"])) ?? "")
+                let ddcNames = Dictionary(uniqueKeysWithValues: ddcList.map { ($0.id, $0.name) })
+                // Check every external monitor: standard DDC/CI first, then Realtek hardware PWM.
+                var candidates: [Monitor] = ddcList.filter { externalIDs.contains($0.id) }
+                for ext in externals where !candidates.contains(where: { $0.id == ext.id }) {
+                    candidates.append(Monitor(id: ext.id, name: ddcNames[ext.id] ?? ext.name, kind: .ddc))
                 }
-                // Every other external monitor gets software dimming.
-                for monitor in SoftwareDimmer.externalMonitors() where !supported.contains(where: { $0.id == monitor.id }) {
-                    supported.append(monitor)
+                var supported: [Monitor] = []
+                for candidate in candidates {
+                    if let _ = try? await DDC.read(candidate) {
+                        supported.append(Monitor(id: candidate.id, name: candidate.name, kind: .ddc))
+                    } else if await RealtekPWM.probe(candidate.id).supported {
+                        supported.append(Monitor(id: candidate.id, name: candidate.name, kind: .realtekPWM))
+                    }
                 }
                 guard revision == currentRevision else { return }
                 monitors = supported
                 guard !supported.isEmpty else {
-                    throw BrightnessError(message: "No external monitor found. Check the cable, then try Refresh.")
+                    throw BrightnessError(message: "No supported external monitor found. Check the cable or enable DDC/CI in the monitor’s menu, then try Refresh.")
                 }
                 let preferred = selectedID.isEmpty ? UserDefaults.standard.string(forKey: "display") : selectedID
                 selectedID = supported.first { $0.id == preferred }?.id ?? supported[0].id
@@ -247,6 +213,22 @@ final class BrightnessModel: ObservableObject {
                 guard revision == currentRevision else { return }
                 self.error = error.localizedDescription
                 loading = false
+            }
+        }
+    }
+
+    /// Reapplies any session hardware PWM levels if sleep/standby reset scaler RAM to boot defaults.
+    func reapplyRealtekAfterWake() {
+        let targets = realtekSessionLevels
+        guard !targets.isEmpty else { return }
+        Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            let online = Set(ExternalDisplays.all().map(\.id))
+            for (uuid, target) in targets where online.contains(uuid) {
+                let info = await RealtekPWM.probe(uuid)
+                if info.supported && info.percent != target {
+                    _ = try? await RealtekPWM.write(uuid, percent: target)
+                }
             }
         }
     }
@@ -273,10 +255,13 @@ final class BrightnessModel: ObservableObject {
 
     private func loadSelection(_ currentRevision: Int) async throws {
         guard let monitor = selected else { return }
-        if monitor.software {
+        switch monitor.kind {
+        case .realtekPWM:
+            let value = try await RealtekPWM.read(monitor.id)
+            guard revision == currentRevision else { return }
             maximum = 100
-            brightness = SoftwareDimmer.level(for: monitor.id)
-        } else {
+            brightness = Double(value)
+        case .ddc:
             let maxValue = try await DDC.read(monitor, maximum: true)
             let value = try await DDC.read(monitor)
             guard revision == currentRevision else { return }
@@ -307,12 +292,32 @@ final class BrightnessModel: ObservableObject {
         pending?.cancel()
         revision += 1
         let currentRevision = revision
-        if monitor.software {
-            // Gamma changes are instant, so follow the slider without debouncing.
-            applying = false
-            UserDefaults.standard.set(brightness, forKey: "lastBrightness")
-            error = SoftwareDimmer.setLevel(brightness, for: monitor.id)
-                ? nil : "Couldn’t dim this monitor. Try Refresh."
+        if monitor.kind == .realtekPWM {
+            let value = Int(brightness.rounded())
+            applying = true
+            error = nil
+            pending = Task {
+                do {
+                    try await Task.sleep(nanoseconds: 50_000_000)
+                    try Task.checkCancellation()
+                    let actual = try await RealtekPWM.write(monitor.id, percent: value)
+                    guard revision == currentRevision else { return }
+                    brightness = Double(actual)
+                    realtekSessionLevels[monitor.id] = actual
+                    UserDefaults.standard.set(brightness, forKey: "lastBrightness")
+                    applying = false
+                    if abs(actual - value) > 1 {
+                        error = "The monitor kept a different brightness."
+                    }
+                } catch is CancellationError {
+                    // A newer slider position replaces this request.
+                } catch {
+                    guard revision == currentRevision else { return }
+                    self.error = error.localizedDescription
+                    applying = false
+                    ready = false
+                }
+            }
             return
         }
         let value = Int((brightness / 100 * Double(maximum)).rounded())
@@ -719,14 +724,6 @@ struct PanelCard: View {
             .padding(.horizontal, 2)
             .animation(Motion.value, value: model.brightness)
 
-            if model.selected?.software == true {
-                Text("Dimmed in software. This monitor doesn’t support hardware brightness (DDC/CI).")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 5)
-            }
-
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("Sharper text").font(.system(size: 12))
@@ -905,7 +902,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var menuIsOpen = false
     private var sizeObserver: AnyCancellable?
     private var scrollRemainder = 0.0
-    private var dimmingTimer: Timer?
     private var closeGeneration = 0
     private func trace(_ message: String) {
         if CommandLine.arguments.contains("--debug-ui") {
@@ -933,27 +929,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         center.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.menuIsOpen = false }
         }
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(displaysChanged), name: NSWorkspace.didWakeNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(systemDidWake), name: NSWorkspace.didWakeNotification, object: nil)
         login.configureOnFirstLaunch()
         hiDPI.start()
-        // Software dimming doesn't outlive the app; restore the saved level, and put it back
-        // if macOS resets the gamma table (wake, unlock, colour profile changes).
-        SoftwareDimmer.reapplyAll()
-        dimmingTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in
-            MainActor.assumeIsolated { if SoftwareDimmer.anyDimmed { SoftwareDimmer.reapplyAll() } }
-        }
         if CommandLine.arguments.contains("--open") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.togglePanel() }
         }
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        SoftwareDimmer.restoreAll()
+    @objc func systemDidWake() {
+        displaysChanged()
+        model.reapplyRealtekAfterWake()
     }
 
     @objc func displaysChanged() {
         hiDPI.displaysChanged()
-        SoftwareDimmer.reapplyAll()
         // Read hardware only while controls are visible. Opening always rescans.
         if panel?.isVisible == true {
             model.refresh()
@@ -1157,17 +1147,25 @@ if CommandLine.arguments.contains("--login-status") {
     @unknown default: print("Launch at login: unknown status")
     }
 } else if CommandLine.arguments.contains("--check") {
-    let displays = DDC.parseDisplays((try? DDC.runSync(["display", "list"])) ?? "")
-    var hardware = Set<String>()
-    for display in displays {
-        if let value = try? DDC.runSync(["display", display.id, "get", "luminance"]) {
-            hardware.insert(display.id)
-            print("\(display.name): \(value) (DDC/CI)")
-        }
+    let externals = MainActor.assumeIsolated { ExternalDisplays.all() }
+    let externalIDs = Set(externals.map(\.id))
+    let ddcDisplays = DDC.parseDisplays((try? DDC.runSync(["display", "list"])) ?? "")
+    let ddcNames = Dictionary(uniqueKeysWithValues: ddcDisplays.map { ($0.id, $0.name) })
+    var candidates = ddcDisplays.filter { externalIDs.contains($0.id) }
+    for ext in externals where !candidates.contains(where: { $0.id == ext.id }) {
+        candidates.append(Monitor(id: ext.id, name: ddcNames[ext.id] ?? ext.name, kind: .ddc))
     }
-    MainActor.assumeIsolated {
-        for monitor in SoftwareDimmer.externalMonitors() where !hardware.contains(monitor.id) {
-            print("\(monitor.name): \(Int(SoftwareDimmer.level(for: monitor.id)))% (software dimming)")
+    for display in candidates {
+        if let value = try? DDC.runSync(["display", display.id, "get", "luminance"]) {
+            print("\(display.name): \(value) (DDC/CI)")
+        } else {
+            let pwm = RealtekPWM.probeSync(display.id)
+            if pwm.supported {
+                let mode = pwm.osdSync ? "hardware PWM + OSD sync" : "hardware PWM"
+                print("\(display.name): \(pwm.percent)% (\(mode))")
+            } else {
+                print("\(display.name): unsupported")
+            }
         }
     }
 } else if CommandLine.arguments.contains("--test") {
@@ -1204,13 +1202,19 @@ if CommandLine.arguments.contains("--login-status") {
     precondition(hiDPILooksLike(nativeWidth: 1920, nativeHeight: 1080, factor: HiDPILevel.all[1].factor) == (2240, 1260))
     precondition(hiDPILooksLike(nativeWidth: 1920, nativeHeight: 1080, factor: HiDPILevel.all[2].factor) == (2560, 1440))
     print("HiDPI levels draw at 3840×2160, 4480×2520 and 5120×2880 on a 1080p monitor")
-    MainActor.assumeIsolated {
-        precondition(SoftwareDimmer.factor(for: 100) == 1)
-        precondition(abs(SoftwareDimmer.factor(for: 0) - SoftwareDimmer.floor) < 1e-9)
-        precondition(SoftwareDimmer.factor(for: -5) == SoftwareDimmer.factor(for: 0))
-        precondition(SoftwareDimmer.factor(for: 50) > SoftwareDimmer.factor(for: 40))
+    for inverted in [true, false] {
+        for pct in 0...100 {
+            let reg = rtd_pwm_percent_to_reg(Int32(pct), inverted)
+            let back = rtd_pwm_reg_to_percent(reg, inverted)
+            precondition(back == Int32(pct), "Round-trip failed for \(pct)% inverted=\(inverted): reg=\(reg) back=\(back)")
+        }
+        precondition(rtd_pwm_percent_to_reg(100, inverted) == (inverted ? 0x00 : 0xFF))
+        precondition(rtd_pwm_percent_to_reg(50, inverted) == (inverted ? 0x71 : 0x8E))
+        precondition(rtd_pwm_percent_to_reg(0, inverted) == (inverted ? 0xE1 : 0x1E))
+        precondition(rtd_pwm_percent_to_reg(-10, inverted) == rtd_pwm_percent_to_reg(0, inverted))
+        precondition(rtd_pwm_percent_to_reg(150, inverted) == rtd_pwm_percent_to_reg(100, inverted))
     }
-    print("Software dimming never goes fully dark")
+    print("Realtek hardware PWM mapping round-trips cleanly and never goes dark")
     print("All checks passed")
 } else {
     MainActor.assumeIsolated {

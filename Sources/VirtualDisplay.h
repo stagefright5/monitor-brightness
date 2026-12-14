@@ -1,6 +1,7 @@
 // Private CoreGraphics interfaces (macOS 11+) used by display utilities to create virtual screens.
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import "RealtekPWM.h"
 
 @interface CGVirtualDisplayDescriptor : NSObject
 @property (retain, nonatomic) dispatch_queue_t queue;
